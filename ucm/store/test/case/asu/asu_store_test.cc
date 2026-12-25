@@ -31,6 +31,7 @@
 #include <gtest/gtest.h>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <string>
 #include <thread>
 #include <unistd.h>
@@ -243,6 +244,8 @@ std::shared_ptr<FakeKvClientState> UseFakeClient(UC::AsuStore::AsuStore& store)
     return state;
 }
 
+constexpr std::size_t kBaseTensorSize = 64;
+
 UC::Detail::Dictionary MakeBaseConfig()
 {
     UC::Detail::Dictionary config;
@@ -250,9 +253,9 @@ UC::Detail::Dictionary MakeBaseConfig()
     config.Set("asu_name_prefix", std::string{"asu-store-test"});
     config.Set("asu_ports", std::vector<ssize_t>{12345});
     config.SetNumber("device_id", 0);
-    config.SetNumber("tensor_size", std::size_t{64});
-    config.SetNumber("shard_size", std::size_t{64});
-    config.SetNumber("block_size", std::size_t{64});
+    config.SetNumber("tensor_size", kBaseTensorSize);
+    config.SetNumber("shard_size", kBaseTensorSize);
+    config.SetNumber("block_size", kBaseTensorSize);
     config.SetNumber("asu_wait_timeout_ms", std::uint64_t{1000});
     config.SetNumber("asu_query_timeout_ms", std::uint64_t{500});
     config.SetNumber("asu_client_max_inflight_tasks", std::uint64_t{16});
@@ -495,7 +498,7 @@ TEST_F(AsuStoreMetricsTest, SubmissionsCountAllErrorsButOnlyAcceptedBytes)
         const auto prefix = std::string("asu_") + operation;
         EXPECT_EQ(Count(prefix + "_requests_total"), 3);
         EXPECT_EQ(Count(prefix + "_submit_errors_total"), 2);
-        EXPECT_EQ(Count(prefix + "_submitted_bytes_total"), 2 * kv::kAlignmentBytes);
+        EXPECT_EQ(Count(prefix + "_submitted_bytes_total"), 2 * kBaseTensorSize);
         EXPECT_EQ(Samples(prefix + "_submit_duration_ms"), 3U);
     }
     EXPECT_EQ(Count("asu_wait_requests_total"), 0);
@@ -521,8 +524,8 @@ TEST_F(AsuStoreMetricsTest, WaitCountsCallsTimeoutsAndTaskResultErrors)
     EXPECT_EQ(Samples("asu_wait_duration_ms"), 4U);
     EXPECT_EQ(Count("asu_load_submit_errors_total"), 0);
     EXPECT_EQ(Count("asu_dump_submit_errors_total"), 0);
-    EXPECT_EQ(Count("asu_load_submitted_bytes_total"), kv::kAlignmentBytes);
-    EXPECT_EQ(Count("asu_dump_submitted_bytes_total"), kv::kAlignmentBytes);
+    EXPECT_EQ(Count("asu_load_submitted_bytes_total"), kBaseTensorSize);
+    EXPECT_EQ(Count("asu_dump_submitted_bytes_total"), kBaseTensorSize);
 }
 
 TEST_F(AsuStoreMetricsTest, DisabledStoreDoesNotEmitNativeSamplesWithActiveCollector)
@@ -630,6 +633,48 @@ TEST(UCAsuStoreTest, ParsesNidsBackendWithoutAsuIds)
     EXPECT_EQ(state->initConfigs.back().nidsMainConfigPath, "/tmp/nids-main.conf");
     EXPECT_EQ(state->initConfigs.back().nidsLibraryPath, "/tmp/librdma.so");
     EXPECT_TRUE(state->initConfigs.back().asuIds.empty());
+}
+
+TEST(UCAsuStoreTest, NidsCurrentDeviceAlignsStorageOffsetsOnly)
+{
+    UC::AsuStore::AsuStore store;
+    auto state = UseFakeClient(store);
+    auto config = MakeBaseConfig();
+    config.Set("asu_backend", std::string{"nids"});
+    config.Set("asu_nids_main_config_path", std::string{"/tmp/nids-main.conf"});
+    config.Set("asu_nids_library_path", std::string{"/tmp/librdma.so"});
+    config.SetNumber("tensor_size", 100);
+    config.SetNumber("shard_size", 200);
+    config.SetNumber("block_size", 400);
+    alignas(kv::kAlignmentBytes) std::array<std::byte, kv::kAlignmentBytes> buffer{};
+    RegisterPersistentRanges(config, {
+                                         {buffer.data(), buffer.size()}
+    });
+    config.SetNumber("device_id", -1);
+    ASSERT_TRUE(store.Setup(config).Success());
+
+    // Both tensors fit exactly at the end of a single registered region.
+    auto* first = buffer.data() + buffer.size() - 200;
+    auto block = UC::Test::Detail::TypesHelper::MakeBlockId("d1b2c3d4e5f6789012345678901234ab");
+    UC::Detail::TaskDesc task;
+    task.push_back(UC::Detail::Shard{
+        block, 1, {first, first + 100}
+    });
+    auto dump = store.Dump(task);
+    ASSERT_TRUE(dump.HasValue()) << dump.Error().ToString();
+    ASSERT_TRUE(store.Wait(dump.Value()).Success());
+    auto load = store.Load(task);
+    ASSERT_TRUE(load.HasValue()) << load.Error().ToString();
+    ASSERT_TRUE(store.Wait(load.Value()).Success());
+    for (const auto* entries : {&state->lastStoreEntries, &state->lastLoadEntries}) {
+        ASSERT_EQ(entries->size(), 2U);
+        for (std::size_t i = 0; i < entries->size(); ++i) {
+            const auto& entry = entries->at(i);
+            EXPECT_EQ(entry.offset, (2 + i) * kv::kAlignmentBytes);
+            EXPECT_EQ(entry.buffer.region.addr, reinterpret_cast<std::uint64_t>(first + i * 100));
+            EXPECT_EQ(entry.buffer.region.size, 100U);
+        }
+    }
 }
 
 TEST(UCAsuStoreTest, NidsBackendRequiresAConfigPath)
@@ -1427,10 +1472,7 @@ TEST(UCAsuStoreTest, UsesNonLayerwiseMlaTensorOffsets)
     auto status = store.Setup(config);
     ASSERT_TRUE(status.Success()) << status.ToString();
     ASSERT_FALSE(state->initConfigs.empty());
-    ASSERT_EQ(state->initConfigs.back().tensorSizes.size(), std::size_t{3});
-    EXPECT_EQ(state->initConfigs.back().tensorSizes[0], std::size_t{512});
-    EXPECT_EQ(state->initConfigs.back().tensorSizes[1], std::size_t{512});
-    EXPECT_EQ(state->initConfigs.back().tensorSizes[2], std::size_t{512});
+    EXPECT_EQ(state->initConfigs.back().tensorSizes, (std::vector<std::size_t>{100, 120, 140}));
 
     auto block = UC::Test::Detail::TypesHelper::MakeBlockId("d1b2c3d4e5f6789012345678901234ab");
     UC::Detail::TaskDesc task;
@@ -1442,11 +1484,11 @@ TEST(UCAsuStoreTest, UsesNonLayerwiseMlaTensorOffsets)
     auto dump = store.Dump(task);
     ASSERT_TRUE(dump.HasValue()) << dump.Error().ToString();
     ASSERT_EQ(state->lastStoreEntries.size(), 3);
-    EXPECT_EQ(state->lastStoreEntries[0].buffer.region.size, std::size_t{512});
+    EXPECT_EQ(state->lastStoreEntries[0].buffer.region.size, std::size_t{100});
     EXPECT_EQ(state->lastStoreEntries[0].offset, std::uint32_t{0});
-    EXPECT_EQ(state->lastStoreEntries[1].buffer.region.size, std::size_t{512});
+    EXPECT_EQ(state->lastStoreEntries[1].buffer.region.size, std::size_t{120});
     EXPECT_EQ(state->lastStoreEntries[1].offset, std::uint32_t{512});
-    EXPECT_EQ(state->lastStoreEntries[2].buffer.region.size, std::size_t{512});
+    EXPECT_EQ(state->lastStoreEntries[2].buffer.region.size, std::size_t{140});
     EXPECT_EQ(state->lastStoreEntries[2].offset, std::uint32_t{1024});
 }
 
@@ -1483,11 +1525,12 @@ TEST(UCAsuStoreTest, UsesHmaTensorOffsetsInConnectorOrder)
     auto dump = store.Dump(task);
     ASSERT_TRUE(dump.HasValue()) << dump.Error().ToString();
     ASSERT_EQ(state->lastStoreEntries.size(), 3);
+    const std::array<std::size_t, 3> expectedSizes{100, 200, 300};
     const std::array<std::uint32_t, 3> expectedOffsets{0, 512, 1024};
     for (std::size_t index = 0; index < expectedOffsets.size(); ++index) {
         EXPECT_EQ(state->lastStoreEntries[index].buffer.region.addr,
                   reinterpret_cast<std::uint64_t>(buffers[index].data()));
-        EXPECT_EQ(state->lastStoreEntries[index].buffer.region.size, std::size_t{512});
+        EXPECT_EQ(state->lastStoreEntries[index].buffer.region.size, expectedSizes[index]);
         EXPECT_EQ(state->lastStoreEntries[index].offset, expectedOffsets[index]);
     }
 }
@@ -1523,7 +1566,7 @@ TEST(UCAsuStoreTest, UsesLayerwiseMlaTensorOffsets)
     ASSERT_EQ(state->lastStoreEntries.size(), 1);
     EXPECT_EQ(state->lastStoreEntries[0].buffer.region.addr,
               reinterpret_cast<std::uint64_t>(buffer.data()));
-    EXPECT_EQ(state->lastStoreEntries[0].buffer.region.size, std::size_t{512});
+    EXPECT_EQ(state->lastStoreEntries[0].buffer.region.size, std::size_t{128});
     EXPECT_EQ(state->lastStoreEntries[0].offset, std::uint32_t{1024});
 }
 
@@ -1531,7 +1574,7 @@ TEST(UCAsuStoreTest, UsesMultiSegmentLayerwiseMlaTensorOffsets)
 {
     constexpr std::size_t shardIndex = 2;
     constexpr std::size_t alignment = kv::kAlignmentBytes;
-    constexpr std::size_t alignedShardSize = alignment * 2;
+    constexpr std::size_t shardStride = alignment * 3;
 
     UC::AsuStore::AsuStore store;
     auto state = UseFakeClient(store);
@@ -1541,12 +1584,13 @@ TEST(UCAsuStoreTest, UsesMultiSegmentLayerwiseMlaTensorOffsets)
     config.Set("asu_ids", std::vector<ssize_t>{1001});
     config.Set("tensor_layout", std::string{"mla"});
     config.SetNumber("tensor_size", std::size_t{0});
-    config.Set("tensor_size_list", std::vector<ssize_t>{128, 64});
-    config.SetNumber("shard_size", std::size_t{192});
-    config.SetNumber("block_size", std::size_t{576});
+    config.Set("tensor_size_list", std::vector<ssize_t>{513, 64});
+    // The connector can pad each shard to 4 KiB. Only the shard count comes from these sizes.
+    config.SetNumber("shard_size", std::size_t{4096});
+    config.SetNumber("block_size", std::size_t{3 * 4096});
 
-    std::array<std::byte, alignment> mainCache{};
-    std::array<std::byte, alignment> ropeCache{};
+    std::array<std::byte, 513> mainCache{};
+    std::array<std::byte, 64> ropeCache{};
     const std::array<void*, 2> buffers{mainCache.data(), ropeCache.data()};
     RegisterPersistentRanges(
         config, {
@@ -1567,19 +1611,20 @@ TEST(UCAsuStoreTest, UsesMultiSegmentLayerwiseMlaTensorOffsets)
     ASSERT_TRUE(dump.HasValue()) << dump.Error().ToString();
     ASSERT_EQ(state->lastStoreEntries.size(), buffers.size());
 
+    const std::array<std::size_t, 2> expectedSizes{mainCache.size(), ropeCache.size()};
     const std::array<std::uint32_t, 2> expectedOffsets{
-        shardIndex * alignedShardSize,
-        shardIndex * alignedShardSize + alignment,
+        shardIndex * shardStride,
+        shardIndex * shardStride + 2 * alignment,
     };
     for (std::size_t index = 0; index < buffers.size(); ++index) {
         EXPECT_EQ(state->lastStoreEntries[index].buffer.region.addr,
                   reinterpret_cast<std::uint64_t>(buffers[index]));
-        EXPECT_EQ(state->lastStoreEntries[index].buffer.region.size, alignment);
+        EXPECT_EQ(state->lastStoreEntries[index].buffer.region.size, expectedSizes[index]);
         EXPECT_EQ(state->lastStoreEntries[index].offset, expectedOffsets[index]);
     }
 }
 
-TEST(UCAsuStoreTest, AlignsTensorSizeAndDerivesShardBlockSize)
+TEST(UCAsuStoreTest, AlignsOffsetsAndPreservesConfiguredSizes)
 {
     UC::AsuStore::AsuStore store;
     auto state = UseFakeClient(store);
@@ -1591,7 +1636,7 @@ TEST(UCAsuStoreTest, AlignsTensorSizeAndDerivesShardBlockSize)
     config.SetNumber("shard_size", std::size_t{100});
     config.SetNumber("block_size", std::size_t{300});
 
-    std::array<std::byte, kv::kAlignmentBytes> buffer{};
+    std::array<std::byte, 100> buffer{};
     RegisterPersistentRanges(config, {
                                          {buffer.data(), buffer.size()}
     });
@@ -1599,11 +1644,9 @@ TEST(UCAsuStoreTest, AlignsTensorSizeAndDerivesShardBlockSize)
     ASSERT_TRUE(status.Success()) << status.ToString();
     ASSERT_FALSE(state->initConfigs.empty());
     ASSERT_EQ(state->initConfigs.back().tensorSizes.size(), std::size_t{1});
-    EXPECT_EQ(state->initConfigs.back().tensorSizes[0],
-              static_cast<std::size_t>(kv::kAlignmentBytes));
-    EXPECT_EQ(state->initConfigs.back().shardSize, static_cast<std::size_t>(kv::kAlignmentBytes));
-    EXPECT_EQ(state->initConfigs.back().blockSize,
-              static_cast<std::size_t>(kv::kAlignmentBytes) * 3);
+    EXPECT_EQ(state->initConfigs.back().tensorSizes[0], buffer.size());
+    EXPECT_EQ(state->initConfigs.back().shardSize, std::size_t{100});
+    EXPECT_EQ(state->initConfigs.back().blockSize, std::size_t{300});
 
     auto block = UC::Test::Detail::TypesHelper::MakeBlockId("abb2c3d4e5f6789012345678901234ab");
     UC::Detail::TaskDesc task;
@@ -1613,8 +1656,7 @@ TEST(UCAsuStoreTest, AlignsTensorSizeAndDerivesShardBlockSize)
     auto dump = store.Dump(task);
     ASSERT_TRUE(dump.HasValue()) << dump.Error().ToString();
     ASSERT_FALSE(state->lastStoreEntries.empty());
-    EXPECT_EQ(state->lastStoreEntries[0].buffer.region.size,
-              static_cast<std::size_t>(kv::kAlignmentBytes));
+    EXPECT_EQ(state->lastStoreEntries[0].buffer.region.size, buffer.size());
     EXPECT_EQ(state->lastStoreEntries[0].offset, kv::kAlignmentBytes * 2);
 }
 
@@ -1632,6 +1674,19 @@ TEST(UCAsuStoreTest, AllowsMultipleShardsPerBlock)
     ASSERT_TRUE(status.Success()) << status.ToString();
 }
 
+TEST(UCAsuStoreTest, RejectsShardCountExceedingAlignedOffsetRange)
+{
+    UC::AsuStore::AsuStore store;
+    auto state = UseFakeClient(store);
+    auto config = MakeBaseConfig();
+    config.Set("asu_ids", std::vector<ssize_t>{1001});
+    // The payload fits in uint32, but each 64-byte tensor starts on a new 512-byte boundary.
+    constexpr std::size_t shards = UINT32_MAX / kv::kAlignmentBytes + 1;
+    config.SetNumber("block_size", shards * kBaseTensorSize);
+    EXPECT_TRUE(store.Setup(config).Failure());
+    EXPECT_TRUE(state->initConfigs.empty());
+}
+
 TEST(UCAsuStoreTest, UsesLayerwiseGqaKeyValueOffsets)
 {
     UC::AsuStore::AsuStore store;
@@ -1642,12 +1697,12 @@ TEST(UCAsuStoreTest, UsesLayerwiseGqaKeyValueOffsets)
     config.Set("asu_ids", std::vector<ssize_t>{1001});
     config.Set("tensor_layout", std::string{"gqa"});
     config.SetNumber("tensor_size", std::size_t{0});
-    config.Set("tensor_size_list", std::vector<ssize_t>{100, 200});
-    config.SetNumber("shard_size", std::size_t{300});
-    config.SetNumber("block_size", std::size_t{900});
+    config.Set("tensor_size_list", std::vector<ssize_t>{512, 513});
+    config.SetNumber("shard_size", std::size_t{1025});
+    config.SetNumber("block_size", std::size_t{3075});
 
-    std::array<std::byte, kv::kAlignmentBytes> key{};
-    std::array<std::byte, kv::kAlignmentBytes> value{};
+    std::array<std::byte, 512> key{};
+    std::array<std::byte, 513> value{};
     RegisterPersistentRanges(config, {
                                          {key.data(),   key.size()  },
                                          {value.data(), value.size()}
@@ -1666,12 +1721,12 @@ TEST(UCAsuStoreTest, UsesLayerwiseGqaKeyValueOffsets)
     ASSERT_EQ(state->lastStoreEntries.size(), 2);
     EXPECT_EQ(state->lastStoreEntries[0].buffer.region.addr,
               reinterpret_cast<std::uint64_t>(key.data()));
-    EXPECT_EQ(state->lastStoreEntries[0].buffer.region.size, std::size_t{512});
+    EXPECT_EQ(state->lastStoreEntries[0].buffer.region.size, key.size());
     EXPECT_EQ(state->lastStoreEntries[0].offset, std::uint32_t{1024});
     EXPECT_EQ(state->lastStoreEntries[1].buffer.region.addr,
               reinterpret_cast<std::uint64_t>(value.data()));
-    EXPECT_EQ(state->lastStoreEntries[1].buffer.region.size, std::size_t{512});
-    EXPECT_EQ(state->lastStoreEntries[1].offset, std::uint32_t{2560});
+    EXPECT_EQ(state->lastStoreEntries[1].buffer.region.size, value.size());
+    EXPECT_EQ(state->lastStoreEntries[1].offset, std::uint32_t{3584});
 }
 
 TEST(UCAsuStoreTest, UsesNonLayerwiseGqaKeyValueOffsets)
@@ -1711,7 +1766,7 @@ TEST(UCAsuStoreTest, UsesNonLayerwiseGqaKeyValueOffsets)
     for (std::size_t index = 0; index < expectedOffsets.size(); ++index) {
         EXPECT_EQ(state->lastStoreEntries[index].buffer.region.addr,
                   reinterpret_cast<std::uint64_t>(buffers[index].data()));
-        EXPECT_EQ(state->lastStoreEntries[index].buffer.region.size, std::size_t{512});
+        EXPECT_EQ(state->lastStoreEntries[index].buffer.region.size, index % 2 == 0 ? 100U : 200U);
         EXPECT_EQ(state->lastStoreEntries[index].offset, expectedOffsets[index]);
     }
 }
@@ -1772,7 +1827,7 @@ TEST(UCAsuStoreTest, SharedGqaUsesOneKeyAndDisjointRankOffsetsForDumpAndLoad)
                     EXPECT_EQ(entry.offset, rank * 2048 + offsets[i]);
                     EXPECT_EQ(entry.buffer.region.addr,
                               reinterpret_cast<std::uint64_t>(buffers[i].data()));
-                    EXPECT_EQ(entry.buffer.region.size, buffers[i].size());
+                    EXPECT_EQ(entry.buffer.region.size, i % 2 == 0 ? 100U : 200U);
                     EXPECT_EQ(entry.buffer.handle, MakeTestMrHandle(1));
                 }
             }
@@ -1791,7 +1846,7 @@ TEST(UCAsuStoreTest, SharedGqaChecksRankAndAlignedBlockRange)
     };
     EXPECT_TRUE(setup(0, 0).Failure());
     EXPECT_TRUE(setup(2, 2).Failure());
-    // The 600-byte local block occupies 2048 bytes after tensor alignment.
+    // The four tensors in a 600-byte local block have a combined storage stride of 2048 bytes.
     constexpr std::size_t maxRanks = UINT32_MAX / 2048;
     EXPECT_TRUE(setup(0, maxRanks).Success());
     EXPECT_TRUE(setup(0, maxRanks + 1).Failure());

@@ -32,8 +32,6 @@
 #include <limits>
 #include <memory>
 #include <mutex>
-#include <numeric>
-#include <stdexcept>
 #include <string>
 #include <utility>
 #include "kv_client.h"
@@ -44,8 +42,6 @@
 #include "ucmstore_v1.h"
 
 namespace UC::AsuStore {
-
-enum class TensorLayout { MLA, GQA, HMA };
 
 namespace {
 
@@ -72,13 +68,6 @@ struct KVCacheRegistration {
     std::uintptr_t addr{0};
     std::size_t size{0};
 };
-
-TensorLayout ParseTensorLayout(const std::string& layout)
-{
-    if (layout == "gqa") { return TensorLayout::GQA; }
-    if (layout == "hma") { return TensorLayout::HMA; }
-    return TensorLayout::MLA;
-}
 
 std::size_t AlignUp(std::size_t value, std::size_t alignment)
 {
@@ -311,6 +300,16 @@ kv::KvClientConfig BuildKvClientConfig(const Config& config)
 }
 
 class AsuStore final : public StoreV1 {
+    struct TensorOffset {
+        std::size_t base;
+        std::size_t shardStride;
+    };
+
+    struct TensorLayout {
+        std::size_t shardsPerBlock{0};
+        std::vector<TensorOffset> offsets;
+    };
+
 public:
 #ifdef ASU_BUILD_TESTS
     using ClientFactory = std::function<std::unique_ptr<kv::KvClient>(const Config&)>;
@@ -331,9 +330,22 @@ public:
     Status Setup(const Detail::Dictionary& inConfig) override
     {
         auto config = ParseConfig(inConfig);
-        NormalizeAsuShardConfig(config);
         auto status = CheckConfig(config);
         if (status.Failure()) { return status; }
+
+        auto asuConfig = BuildKvClientConfig(config);
+        auto asuStatus = config.configPath.empty()
+                             ? kv::Status::OK()
+                             : kv::KvClientConfig::LoadFromFile(config.configPath, asuConfig);
+        // A NIDS worker may use the current ACL device even when device_id is unset.
+        const bool nids = asuConfig.backend == kv::KvClientBackend::NIDS;
+        const bool registerRequired =
+            !config.gpuKvBufferAddrs.empty() && (config.deviceId >= 0 || nids);
+        TensorLayout layout;
+        if (config.deviceId >= 0 || registerRequired) {
+            status = BuildTensorLayout(config, layout);
+            if (status.Failure()) { return status; }
+        }
 
         if (config.enableMetrics) {
             // The helper logs failures; continue with the available backend state.
@@ -341,24 +353,17 @@ public:
             kv::metrics::EnsureUcmKvMetricsInstalled();
         }
 
-        tensorLayout_ = ParseTensorLayout(config.tensorLayout);
+        tensorLayout_ = std::move(layout);
         config_ = std::move(config);
 
-        auto asuConfig = BuildKvClientConfig(config_);
-        auto asuStatus = config_.configPath.empty()
-                             ? kv::Status::OK()
-                             : kv::KvClientConfig::LoadFromFile(config_.configPath, asuConfig);
         // asu_config_path replaces the parsed client config wholesale. Re-apply the
         // store's NIDS settings whenever the effective backend is NIDS - whether the
         // YAML or the file itself selected it - because a file that only names the
         // backend still needs the paths this store knows about. File values keep
         // precedence: emplace never overwrites.
-        if (asuStatus.ok() && asuConfig.backend == kv::KvClientBackend::NIDS) {
-            ApplyNidsAttrs(config_, asuConfig);
-        }
         if (asuStatus.ok()) {
-            backend_ = asuConfig.backend;
-            if (backend_ == kv::KvClientBackend::NIDS) {
+            if (nids) {
+                ApplyNidsAttrs(config_, asuConfig);
                 // Only the client submission phase is client-timed; the operator times
                 // the IO wait, so these values no longer bound end-to-end latency.
                 UC_INFO(
@@ -378,12 +383,6 @@ public:
             return ConvertStatus(asuStatus);
         }
 
-        // ASU registers only when a device is claimed, keeping its behaviour unchanged.
-        // NIDS needs the buffers themselves: they are the MRs the library maps, and a
-        // missing device_id there just means "use the current ACL device".
-        const bool registerRequired =
-            !config_.gpuKvBufferAddrs.empty() &&
-            (config_.deviceId >= 0 || backend_ == kv::KvClientBackend::NIDS);
         if (registerRequired) {
             if (config_.deviceId < 0) {
                 UC_WARN(
@@ -727,24 +726,6 @@ private:
         return config;
     }
 
-    void NormalizeAsuShardConfig(Config& config)
-    {
-        if (config.deviceId < 0 || config.tensorSizes.empty() || config.shardSize == 0 ||
-            config.blockSize == 0) {
-            return;
-        }
-        if (config.blockSize % config.shardSize != 0) { return; }
-
-        const auto shardsPerBlock = config.blockSize / config.shardSize;
-        std::size_t alignedShardSize = 0;
-        for (auto& tensorSize : config.tensorSizes) {
-            tensorSize = AlignUp(tensorSize, kv::kAlignmentBytes);
-            alignedShardSize += tensorSize;
-        }
-        config.shardSize = alignedShardSize;
-        config.blockSize = alignedShardSize * shardsPerBlock;
-    }
-
     Status CheckConfig(const Config& config)
     {
         if (config.gpuKvBufferAddrs.size() != config.gpuKvBufferSizes.size()) {
@@ -900,31 +881,60 @@ private:
             return Status::InvalidParam("invalid ASU TP rank({}) or size({})", config.tpRank,
                                         config.tpSize);
         }
-        // Scheduler config check done
-        if (config.deviceId < 0) { return Status::OK(); }
+        return Status::OK();
+    }
 
+    static Status BuildTensorLayout(const Config& config, TensorLayout& layout)
+    {
         if (config.tensorSizes.empty()) { return Status::InvalidParam("invalid tensor size"); }
-        if (config.tensorLayout == "gqa" &&
-            (config.tensorSizes.size() < 2 || config.tensorSizes.size() % 2 != 0)) {
-            return Status::InvalidParam("invalid tensor size count({})", config.tensorSizes.size());
-        }
         if (config.shardSize == 0) { return Status::InvalidParam("invalid shard size"); }
-        if (config.blockSize == 0) { return Status::InvalidParam("invalid block size"); }
-        if (config.blockSize > std::numeric_limits<std::uint32_t>::max() / config.tpSize) {
-            return Status::InvalidParam("block size exceeds uint32 offset range");
-        }
-        const auto tensorSum =
-            std::accumulate(config.tensorSizes.begin(), config.tensorSizes.end(), std::size_t{0});
-        if (tensorSum == 0 || tensorSum > config.shardSize) {
-            return Status::InvalidParam("invalid shard size({})", config.shardSize);
-        }
-        if (config.blockSize % config.shardSize != 0) {
+        if (config.blockSize == 0 || config.blockSize % config.shardSize != 0) {
             return Status::InvalidParam("invalid block size({})", config.blockSize);
         }
-        const auto shardsPerBlock = config.blockSize / config.shardSize;
-        if (shardsPerBlock > 1 && config.tensorLayout == "gqa" && config.tensorSizes.size() != 2) {
-            return Status::InvalidParam("invalid layerwise gqa tensor size count({})",
-                                        config.tensorSizes.size());
+        layout.shardsPerBlock = config.blockSize / config.shardSize;
+        const bool gqa = config.tensorLayout == "gqa";
+        const auto count = config.tensorSizes.size();
+        if (gqa && (count % 2 != 0 || (layout.shardsPerBlock > 1 && count != 2))) {
+            return Status::InvalidParam("invalid gqa tensor size count({})", count);
+        }
+
+        // Bound each shard in whole alignment units before multiplying by shard and TP counts.
+        const auto maxSlots = std::numeric_limits<std::uint32_t>::max() / kv::kAlignmentBytes /
+                              config.tpSize / layout.shardsPerBlock;
+        const auto maxShardStride = maxSlots * kv::kAlignmentBytes;
+        std::size_t shardStride = 0;
+        std::size_t tensorSum = 0;
+        for (const auto size : config.tensorSizes) {
+            if (size == 0 || size > config.shardSize - tensorSum) {
+                return Status::InvalidParam("invalid tensor size({}) for shard({})", size,
+                                            config.shardSize);
+            }
+            if (size > maxShardStride - shardStride) {
+                return Status::InvalidParam("block size exceeds uint32 offset range");
+            }
+            tensorSum += size;
+            shardStride += AlignUp(size, kv::kAlignmentBytes);
+        }
+
+        // Only storage offsets include padding. Keep the original sizes for device I/O.
+        layout.offsets.resize(count);
+        if (gqa) {
+            // Each TP rank stores all keys, then all values, in layer order.
+            auto offset = config.tpRank * layout.shardsPerBlock * shardStride;
+            for (std::size_t group = 0; group < 2; ++group) {
+                for (std::size_t i = group; i < count; i += 2) {
+                    const auto stride = AlignUp(config.tensorSizes[i], kv::kAlignmentBytes);
+                    layout.offsets[i] = {offset, stride};
+                    offset += layout.shardsPerBlock * stride;
+                }
+            }
+        } else {
+            // MLA and HMA keep connector order within each shard.
+            std::size_t offset = 0;
+            for (std::size_t i = 0; i < count; ++i) {
+                layout.offsets[i] = {offset, shardStride};
+                offset += AlignUp(config.tensorSizes[i], kv::kAlignmentBytes);
+            }
         }
         return Status::OK();
     }
@@ -939,71 +949,6 @@ private:
         (void)config;
 #endif
         return kv::CreateKvClient(clientConfig);
-    }
-
-    std::size_t ShardsPerBlock() const { return config_.blockSize / config_.shardSize; }
-
-    std::vector<std::size_t> BuildMlaTensorOffsets(std::size_t shardIndex) const
-    {
-        std::vector<std::size_t> offsets(config_.tensorSizes.size());
-        auto offset = shardIndex * config_.shardSize;
-        for (std::size_t index = 0; index < config_.tensorSizes.size(); ++index) {
-            offsets[index] = offset;
-            offset += config_.tensorSizes[index];
-        }
-        return offsets;
-    }
-
-    std::vector<std::size_t> BuildGqaTensorOffsets(std::size_t shardIndex) const
-    {
-        std::vector<std::size_t> offsets(config_.tensorSizes.size());
-        const auto tpBase = config_.tpRank * config_.blockSize;
-        const auto tensorCount = config_.tensorSizes.size();
-        if (ShardsPerBlock() > 1) {  // layerwise case
-            const auto numLayers = ShardsPerBlock();
-            offsets[0] = tpBase + shardIndex * config_.tensorSizes[0];
-            offsets[1] =
-                tpBase + numLayers * config_.tensorSizes[0] + shardIndex * config_.tensorSizes[1];
-            return offsets;
-        }
-
-        std::size_t keyBase = tpBase;  // non-layerwise case
-        std::size_t keyPrefix = tpBase;
-        std::size_t valuePrefix = 0;
-        for (std::size_t index = 0; index < tensorCount; ++index) {
-            if (index % 2 == 0) { keyBase += config_.tensorSizes[index]; }
-        }
-        for (std::size_t index = 0; index < tensorCount; ++index) {
-            if (index % 2 == 0) {
-                offsets[index] = keyPrefix;
-                keyPrefix += config_.tensorSizes[index];
-            } else {
-                offsets[index] = keyBase + valuePrefix;
-                valuePrefix += config_.tensorSizes[index];
-            }
-        }
-        return offsets;
-    }
-
-    std::vector<std::size_t> BuildHmaTensorOffsets(std::size_t shardIndex) const
-    {
-        std::vector<std::size_t> offsets(config_.tensorSizes.size());
-        auto offset = shardIndex * config_.shardSize;
-        for (std::size_t index = 0; index < config_.tensorSizes.size(); ++index) {
-            offsets[index] = offset;
-            offset += config_.tensorSizes[index];
-        }
-        return offsets;
-    }
-
-    std::vector<std::size_t> BuildTensorOffsets(std::size_t shardIndex) const
-    {
-        switch (tensorLayout_) {
-            case TensorLayout::MLA: return BuildMlaTensorOffsets(shardIndex);
-            case TensorLayout::GQA: return BuildGqaTensorOffsets(shardIndex);
-            case TensorLayout::HMA: return BuildHmaTensorOffsets(shardIndex);
-        }
-        throw std::logic_error("unhandled ASU tensor layout");
     }
 
     AsuStatus Query(const std::vector<kv::CacheKey>& keys, kv::QueryResult& result) const
@@ -1060,16 +1005,15 @@ private:
     Expected<std::vector<kv::KVBuffer>> BuildKvBuffers(const Detail::TaskDesc& task) const
     {
         std::vector<kv::KVBuffer> entries;
-        entries.reserve(task.size() * config_.tensorSizes.size());
+        entries.reserve(task.size() * tensorLayout_.offsets.size());
 
         for (const auto& shard : task) {
-            if (shard.index >= ShardsPerBlock()) {
+            if (shard.index >= tensorLayout_.shardsPerBlock) {
                 return Status::InvalidParam("invalid shard index({})", shard.index);
             }
             if (shard.addrs.size() != config_.tensorSizes.size()) {
                 return Status::InvalidParam("invalid tensor addr count({})", shard.addrs.size());
             }
-            const auto tensorOffsets = BuildTensorOffsets(shard.index);
             for (std::size_t tensorIndex = 0; tensorIndex < shard.addrs.size(); ++tensorIndex) {
                 kv::KVBuffer entry;
                 entry.key = MakeAsuKey(shard.owner);
@@ -1082,7 +1026,9 @@ private:
                 if (entry.buffer.handle == kv::kInvalidMRHandle) {
                     return Status::Error("ASU KV buffer is outside registered persistent regions");
                 }
-                entry.offset = static_cast<std::uint32_t>(tensorOffsets[tensorIndex]);
+                const auto& offset = tensorLayout_.offsets[tensorIndex];
+                entry.offset =
+                    static_cast<std::uint32_t>(offset.base + shard.index * offset.shardStride);
                 entries.emplace_back(std::move(entry));
             }
         }
@@ -1131,9 +1077,7 @@ private:
     };
 
     Config config_;
-    TensorLayout tensorLayout_{TensorLayout::MLA};
-    // Backend actually selected for this instance; may come from asu_config_path.
-    kv::KvClientBackend backend_{kv::KvClientBackend::ASU_TRANSPORT};
+    TensorLayout tensorLayout_;
     std::unique_ptr<kv::KvClient> client_;
     mutable std::mutex persistentRegionsMu_;
     std::vector<RegisteredPersistentRegion> persistentRegions_;
