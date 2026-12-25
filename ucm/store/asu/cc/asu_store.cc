@@ -339,6 +339,11 @@ class AsuStore final : public StoreV1 {
         std::vector<TensorOffset> offsets;
     };
 
+    struct DumpEntryIndices {
+        std::vector<std::size_t> shards;
+        std::vector<std::size_t> tensors;
+    };
+
 public:
 #ifdef ASU_BUILD_TESTS
     using ClientFactory = std::function<std::unique_ptr<kv::KvClient>(const Config&)>;
@@ -630,8 +635,17 @@ private:
         auto status = client_->Wait(static_cast<kv::TaskId>(taskId), config_.waitTimeoutMs, result);
         if (FawaLogEnabled()) {
             const auto& outcome = status.ok() ? result.status : status;
+            for (std::size_t i = 0; i < result.entryStatus.size(); ++i) {
+                const auto& entry = result.entryStatus[i];
+                if (!entry.ok()) {
+                    UC_INFO_UNLIMITED(
+                        "ASU wait_entry {} task_id={} entry_index={} code={} message={}",
+                        fawaLogContext_, taskId, i, static_cast<int>(entry.code), entry.message);
+                }
+            }
             if (outcome.ok()) {
-                UC_INFO_UNLIMITED("ASU wait {} task_id={} status=OK", fawaLogContext_, taskId);
+                UC_INFO_UNLIMITED("ASU wait {} task_id={} status=OK entry_statuses={}",
+                                  fawaLogContext_, taskId, result.entryStatus.size());
             } else {
                 UC_INFO_UNLIMITED("ASU wait {} task_id={} status={} code={} message={}",
                                   fawaLogContext_, taskId,
@@ -655,7 +669,9 @@ private:
 
     Expected<Detail::TaskHandle> Submit(Detail::TaskDesc task, bool store)
     {
-        auto entries = BuildKvBuffers(task);
+        const bool logDump = store && FawaLogEnabled();
+        DumpEntryIndices dumpIndices;
+        auto entries = BuildKvBuffers(task, logDump ? &dumpIndices : nullptr);
         if (!entries) { return entries.Error(); }
         kv::TaskId taskId = kv::kInvalidTaskId;
         std::function<kv::Status()> prerequisite;
@@ -672,22 +688,29 @@ private:
         ioContext.prerequisite = std::move(prerequisite);
         auto status = store ? client_->StoreAsync(entries.Value(), taskId, ioContext)
                             : client_->LoadAsync(entries.Value(), taskId);
-        if (store && FawaLogEnabled()) {
+        if (logDump) {
             std::vector<std::uint64_t> keys;
-            keys.reserve(task.size());
+            std::vector<std::uint32_t> offsets;
+            std::vector<std::uint64_t> sizes;
+            keys.reserve(entries.Value().size());
+            offsets.reserve(entries.Value().size());
+            sizes.reserve(entries.Value().size());
             std::uint64_t bytes = 0;
             std::uint64_t endOffset = 0;
+            // Keep one value per submitted entry in every list, including repeated block keys.
             for (const auto& entry : entries.Value()) {
-                const auto key = KeyLowForLog(entry.key);
-                if (keys.empty() || keys.back() != key) { keys.push_back(key); }
+                keys.push_back(KeyLowForLog(entry.key));
+                offsets.push_back(entry.offset);
+                sizes.push_back(entry.buffer.region.size);
                 bytes += entry.buffer.region.size;
                 endOffset = std::max(endOffset, entry.offset + entry.buffer.region.size);
             }
             UC_INFO_UNLIMITED(
                 "ASU dump {} task_id={} status={} entries={} bytes={} max_end={} "
-                "key_low={}",
+                "key={} offset={} size={} shard_index={} tensor_index={}",
                 fawaLogContext_, taskId, status.ok() ? "SUBMITTED" : "ERROR",
-                entries.Value().size(), bytes, endOffset, keys);
+                entries.Value().size(), bytes, endOffset, keys, offsets, sizes, dumpIndices.shards,
+                dumpIndices.tensors);
         }
         if (!status.ok()) {
             LogAsuStatus("submit task", status);
@@ -1033,13 +1056,12 @@ private:
             keyLows.reserve(keys.size());
             for (const auto& key : keys) { keyLows.push_back(KeyLowForLog(key)); }
             if (status.ok()) {
-                UC_INFO_UNLIMITED(
-                    "ASU exist {} task_id={} keys={} prefix_hits={} key_low={} exists={}",
-                    fawaLogContext_, taskId, keys.size(), result.prefixHitKeys, keyLows,
-                    result.exists);
+                UC_INFO_UNLIMITED("ASU exist {} task_id={} keys={} prefix_hits={} key={} exists={}",
+                                  fawaLogContext_, taskId, keys.size(), result.prefixHitKeys,
+                                  keyLows, result.exists);
             } else {
                 UC_INFO_UNLIMITED(
-                    "ASU exist {} task_id={} keys={} key_low={} status={} code={} message={}",
+                    "ASU exist {} task_id={} keys={} key={} status={} code={} message={}",
                     fawaLogContext_, taskId, keys.size(), keyLows,
                     status.code == AsuStatusCode::TIMEOUT ? "TIMEOUT" : "ERROR",
                     static_cast<int>(status.code), status.message);
@@ -1082,10 +1104,16 @@ private:
         return keys;
     }
 
-    Expected<std::vector<kv::KVBuffer>> BuildKvBuffers(const Detail::TaskDesc& task) const
+    Expected<std::vector<kv::KVBuffer>> BuildKvBuffers(const Detail::TaskDesc& task,
+                                                       DumpEntryIndices* dumpIndices) const
     {
         std::vector<kv::KVBuffer> entries;
-        entries.reserve(task.size() * tensorLayout_.offsets.size());
+        const auto capacity = task.size() * tensorLayout_.offsets.size();
+        entries.reserve(capacity);
+        if (dumpIndices) {
+            dumpIndices->shards.reserve(capacity);
+            dumpIndices->tensors.reserve(capacity);
+        }
 
         for (const auto& shard : task) {
             if (shard.index >= tensorLayout_.shardsPerBlock) {
@@ -1112,6 +1140,11 @@ private:
                 const auto& offset = tensorLayout_.offsets[tensorIndex];
                 entry.offset =
                     static_cast<std::uint32_t>(offset.base + shard.index * offset.shardStride);
+                // Preserve the original column even when a preceding null buffer was skipped.
+                if (dumpIndices) {
+                    dumpIndices->shards.push_back(shard.index);
+                    dumpIndices->tensors.push_back(tensorIndex);
+                }
                 entries.emplace_back(std::move(entry));
             }
         }
