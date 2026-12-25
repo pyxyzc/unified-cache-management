@@ -88,6 +88,35 @@ kv::CacheKey MakeAsuKey(const Detail::BlockId& block)
     return kv::CacheKey::FromBytes(key);
 }
 
+std::uint64_t KeyLowForLog(const kv::CacheKey& key)
+{
+    // MakeAsuKey always supplies a binary key. NIDS reads it in little-endian order.
+    const auto& bytes = *key.TryGetBinaryKey();
+    std::uint64_t value = 0;
+    for (std::size_t i = 0; i < bytes.size(); ++i) {
+        value |= static_cast<std::uint64_t>(bytes[i]) << (8 * i);
+    }
+    return value;
+}
+
+std::string FawaLogContext(const Config& config, const kv::KvClientConfig& client)
+{
+    if (config.uniqueId.find("_fawa_") == std::string::npos) { return {}; }
+    const auto* store = config.uniqueId.find("_fawa_wa") != std::string::npos ? "WA" : "FA";
+    // Read the final client settings so a config file override is visible.
+    std::string ns;
+    if (client.backend == kv::KvClientBackend::NIDS) {
+        auto it = client.attrs.find("nids.kv_ns_id");
+        if (it == client.attrs.end()) { it = client.attrs.find("nids_kv_ns_id"); }
+        if (it != client.attrs.end()) { ns = it->second; }
+    }
+    if (ns.empty() && !client.transportConfigs.empty()) {
+        const auto& attrs = client.transportConfigs.front().attrs;
+        if (auto it = attrs.find("kv_ns_id"); it != attrs.end()) { ns = it->second; }
+    }
+    return fmt::format("store={} kvnsid={}", store, ns.empty() ? "0" : ns);
+}
+
 Status ConvertStatus(const AsuStatus& status)
 {
     if (status.ok()) { return Status::OK(); }
@@ -404,6 +433,7 @@ public:
             }
         }
 
+        fawaLogContext_ = FawaLogContext(config_, asuConfig);
         ShowConfig(config_);
         return Status::OK();
     }
@@ -589,10 +619,26 @@ public:
     }
 
 private:
+    bool FawaLogEnabled() const
+    {
+        return !fawaLogContext_.empty() && Logger::isEnabledFor(Logger::Level::INFO);
+    }
+
     Status WaitForTask(Detail::TaskHandle taskId)
     {
         kv::TaskResult result;
         auto status = client_->Wait(static_cast<kv::TaskId>(taskId), config_.waitTimeoutMs, result);
+        if (FawaLogEnabled()) {
+            const auto& outcome = status.ok() ? result.status : status;
+            if (outcome.ok()) {
+                UC_INFO_UNLIMITED("ASU wait {} task_id={} status=OK", fawaLogContext_, taskId);
+            } else {
+                UC_INFO_UNLIMITED("ASU wait {} task_id={} status={} code={} message={}",
+                                  fawaLogContext_, taskId,
+                                  outcome.code == AsuStatusCode::TIMEOUT ? "TIMEOUT" : "ERROR",
+                                  static_cast<int>(outcome.code), outcome.message);
+            }
+        }
         if (!status.ok()) {
             LogAsuStatus("wait task", status);
             return ConvertStatus(status);
@@ -626,6 +672,23 @@ private:
         ioContext.prerequisite = std::move(prerequisite);
         auto status = store ? client_->StoreAsync(entries.Value(), taskId, ioContext)
                             : client_->LoadAsync(entries.Value(), taskId);
+        if (store && FawaLogEnabled()) {
+            std::vector<std::uint64_t> keys;
+            keys.reserve(task.size());
+            std::uint64_t bytes = 0;
+            std::uint64_t endOffset = 0;
+            for (const auto& entry : entries.Value()) {
+                const auto key = KeyLowForLog(entry.key);
+                if (keys.empty() || keys.back() != key) { keys.push_back(key); }
+                bytes += entry.buffer.region.size;
+                endOffset = std::max(endOffset, entry.offset + entry.buffer.region.size);
+            }
+            UC_INFO_UNLIMITED(
+                "ASU dump {} task_id={} status={} entries={} bytes={} max_end={} "
+                "key_low={}",
+                fawaLogContext_, taskId, status.ok() ? "SUBMITTED" : "ERROR",
+                entries.Value().size(), bytes, endOffset, keys);
+        }
         if (!status.ok()) {
             LogAsuStatus("submit task", status);
             return ConvertStatus(status);
@@ -955,15 +1018,32 @@ private:
     {
         kv::TaskId taskId = kv::kInvalidTaskId;
         auto status = client_->QueryAsync(keys, taskId);
-        if (!status.ok()) { return status; }
-
-        kv::TaskResult taskResult;
-        status = client_->Wait(taskId, config_.queryTimeoutMs, taskResult);
-        if (taskResult.queryResult.has_value()) {
-            result = std::move(*taskResult.queryResult);
-        } else if (status.ok()) {
-            return AsuStatus::Error(kv::StatusCode::INTERNAL_ERROR,
-                                    "client query result is missing");
+        if (status.ok()) {
+            kv::TaskResult taskResult;
+            status = client_->Wait(taskId, config_.queryTimeoutMs, taskResult);
+            if (taskResult.queryResult.has_value()) {
+                result = std::move(*taskResult.queryResult);
+            } else if (status.ok()) {
+                status = AsuStatus::Error(kv::StatusCode::INTERNAL_ERROR,
+                                          "client query result is missing");
+            }
+        }
+        if (FawaLogEnabled()) {
+            std::vector<std::uint64_t> keyLows;
+            keyLows.reserve(keys.size());
+            for (const auto& key : keys) { keyLows.push_back(KeyLowForLog(key)); }
+            if (status.ok()) {
+                UC_INFO_UNLIMITED(
+                    "ASU exist {} task_id={} keys={} prefix_hits={} key_low={} exists={}",
+                    fawaLogContext_, taskId, keys.size(), result.prefixHitKeys, keyLows,
+                    result.exists);
+            } else {
+                UC_INFO_UNLIMITED(
+                    "ASU exist {} task_id={} keys={} key_low={} status={} code={} message={}",
+                    fawaLogContext_, taskId, keys.size(), keyLows,
+                    status.code == AsuStatusCode::TIMEOUT ? "TIMEOUT" : "ERROR",
+                    static_cast<int>(status.code), status.message);
+            }
         }
         return status;
     }
@@ -1083,6 +1163,7 @@ private:
     };
 
     Config config_;
+    std::string fawaLogContext_;
     TensorLayout tensorLayout_;
     std::unique_ptr<kv::KvClient> client_;
     mutable std::mutex persistentRegionsMu_;
