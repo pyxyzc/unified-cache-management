@@ -21,6 +21,7 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  * */
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <gtest/gtest.h>
@@ -585,6 +586,131 @@ TEST_F(KvClientNidsTest, UnknownTaskIdsAreReported)
     EXPECT_EQ(status.code, StatusCode::TASK_NOT_FOUND);
 }
 
+TEST_F(KvClientNidsTest, PartialCompletionAdmitsNextBatchBeforeAnyWait)
+{
+    nids_stub_set_flow_limit(4);
+    nids_stub_set_check_completed(0);
+    const auto entry = MakeBuffer(handle(), kBaseAddr, kBlockBytes, 0, 1);
+    TaskId first, second;
+    ASSERT_TRUE(client_->StoreAsync(std::vector<KVBuffer>(4, entry), first).ok());
+    ASSERT_TRUE(WaitUntil([] { return nids_stub_inflight_entries() == 4; }));
+    const auto firstId = nids_stub_call(0)->task_id;
+    nids_stub_complete_entries(firstId, 2);
+    ASSERT_TRUE(WaitUntil([] { return nids_stub_inflight_entries() == 2; }));
+    const auto probes = nids_stub_check_calls();
+    ASSERT_TRUE(WaitUntil([=] { return nids_stub_check_calls() > probes; }));
+    EXPECT_EQ(nids_stub_inflight_entries(), 2U);
+
+    ASSERT_TRUE(client_->LoadAsync(std::vector<KVBuffer>(2, entry), second).ok());
+    ASSERT_TRUE(WaitUntil([] { return nids_stub_pending_tasks() == 2; }));
+    EXPECT_EQ(nids_stub_inflight_entries(), 4U);
+    // The shorter task must be probed even while the first is incomplete.
+    nids_stub_complete_entries(nids_stub_call(1)->task_id, 2);
+    ASSERT_TRUE(WaitUntil([] { return nids_stub_inflight_entries() == 2; }));
+    EXPECT_EQ(nids_stub_wait_calls(), 0U);
+    TaskResult result;
+    EXPECT_TRUE(client_->Wait(second, 1000, result).ok());
+    EXPECT_TRUE(client_->Wait(first, 1000, result).ok());
+    EXPECT_EQ(nids_stub_inflight_entries(), 0U);
+    EXPECT_EQ(nids_stub_pending_tasks(), 0U);
+    EXPECT_EQ(nids_stub_wait_calls(), 2U);
+}
+
+TEST_F(KvClientNidsTest, DisabledCheckerLeavesFlowCreditsUntilWait)
+{
+    ASSERT_TRUE(client_->Shutdown().ok());
+    auto config = MakeConfig();
+    config.attrs["nids.background_check_enabled"] = "false";
+    ASSERT_TRUE(client_->Init(config).ok());
+    registered_ = RegisterDefaultRegion();
+    nids_stub_set_flow_limit(1);
+    const auto entry = MakeBuffer(handle(), kBaseAddr, kBlockBytes, 0, 1);
+    TaskId first;
+    ASSERT_TRUE(client_->StoreAsync({entry}, first).ok());
+    ASSERT_TRUE(WaitUntil([] { return nids_stub_pending_tasks() == 1; }));
+    EXPECT_FALSE(StoreAndWait({entry}).ok());
+    EXPECT_EQ(nids_stub_check_calls(), 0U);
+    EXPECT_EQ(nids_stub_inflight_entries(), 1U);
+    TaskResult result;
+    EXPECT_TRUE(client_->Wait(first, 1000, result).ok());
+    EXPECT_EQ(nids_stub_inflight_entries(), 0U);
+}
+
+TEST_F(KvClientNidsTest, BackgroundProbeRetriesAndCachesCompletionWithoutConsumingResults)
+{
+    nids_stub_set_check_error(NIDS_KV_ERR_INTERNAL);
+    nids_stub_set_entry_status(3);
+    TaskId id;
+    ASSERT_TRUE(client_->StoreAsync({MakeBuffer(handle(), kBaseAddr, kBlockBytes, 0, 1)}, id).ok());
+    ASSERT_TRUE(WaitUntil([] { return nids_stub_check_calls() >= 2; }));
+    nids_stub_set_check_error(0);
+    ASSERT_TRUE(WaitUntil([] { return nids_stub_inflight_entries() == 0; }));
+    ASSERT_TRUE(WaitUntil([&] { return client_->Check(id); }));
+    const auto calls = nids_stub_check_calls();
+    EXPECT_TRUE(client_->Check(id));
+    EXPECT_EQ(nids_stub_check_calls(), calls);
+    EXPECT_EQ(nids_stub_pending_tasks(), 1U);
+    TaskResult result;
+    EXPECT_EQ(client_->Wait(id, 1000, result).code, StatusCode::PARTIAL_FAILED);
+    ASSERT_EQ(result.entryStatus.size(), 1U);
+    EXPECT_EQ(result.entryStatus[0].code, StatusCode::ENTRY_KEY_NOT_FOUND);
+    EXPECT_EQ(nids_stub_wait_calls(), 1U);
+    EXPECT_EQ(nids_stub_pending_tasks(), 0U);
+}
+
+TEST_F(KvClientNidsTest, WaitHandsOffInFlightProbeWithoutWaitingForIoDone)
+{
+    nids_stub_set_check_completed(0);
+    nids_stub_set_check_gate(1);
+    struct ReleaseGate {
+        ~ReleaseGate() { nids_stub_set_check_gate(0); }
+    } release;
+    TaskId id;
+    ASSERT_TRUE(client_->LoadAsync({MakeBuffer(handle(), kBaseAddr, kBlockBytes, 0, 1)}, id).ok());
+    ASSERT_TRUE(WaitUntil([] { return nids_stub_check_calls() == 1; }));
+    EXPECT_FALSE(client_->Check(id));
+    std::atomic<int> rejected{0};
+    std::atomic<int> consumed{0};
+    auto wait = [&] {
+        TaskResult result;
+        auto status = client_->Wait(id, 1000, result);
+        if (status.code == StatusCode::TASK_NOT_FOUND) { ++rejected; }
+        if (status.ok()) { ++consumed; }
+    };
+    std::thread first(wait);
+    std::thread second(wait);
+    // A competing waiter is rejected only after one caller has claimed the task.
+    EXPECT_TRUE(WaitUntil([&] { return rejected.load() == 1; }));
+    EXPECT_EQ(nids_stub_wait_calls(), 0U);
+    nids_stub_set_check_gate(0);
+    first.join();
+    second.join();
+    EXPECT_EQ(consumed.load(), 1);
+    EXPECT_EQ(nids_stub_wait_calls(), 1U);
+    EXPECT_EQ(nids_stub_pending_tasks(), 0U);
+}
+
+TEST_F(KvClientNidsTest, RestartDropsPendingProbesAndStartsNewChecker)
+{
+    nids_stub_set_check_completed(0);
+    TaskId id;
+    ASSERT_TRUE(client_->LoadAsync({MakeBuffer(handle(), kBaseAddr, kBlockBytes, 0, 1)}, id).ok());
+    ASSERT_TRUE(WaitUntil([] { return nids_stub_check_calls() >= 1; }));
+    ASSERT_TRUE(client_->Shutdown().ok());
+    EXPECT_EQ(nids_stub_pending_tasks(), 0U);
+    auto config = MakeConfig();
+    config.attrs["nids.check_interval_us"] = "0";
+    EXPECT_EQ(client_->Init(config).code, StatusCode::INVALID_ARGUMENT);
+    config.attrs["nids.check_interval_us"] = "200";
+    ASSERT_TRUE(client_->Init(config).ok());
+    registered_ = RegisterDefaultRegion();
+    const auto calls = nids_stub_check_calls();
+    ASSERT_TRUE(client_->LoadAsync({MakeBuffer(handle(), kBaseAddr, kBlockBytes, 0, 2)}, id).ok());
+    ASSERT_TRUE(WaitUntil([=] { return nids_stub_check_calls() > calls; }));
+    TaskResult result;
+    EXPECT_TRUE(client_->Wait(id, 1000, result).ok());
+}
+
 TEST_F(KvClientNidsTest, CheckProbesTheLibraryCompletionFlag)
 {
     nids_stub_set_check_completed(0);
@@ -592,11 +718,7 @@ TEST_F(KvClientNidsTest, CheckProbesTheLibraryCompletionFlag)
     TaskId taskId = kInvalidTaskId;
     ASSERT_TRUE(client_->StoreAsync("", entries, taskId).ok());
 
-    // Wait until the worker submitted the task and the probe actually reports the
-    // task as still in flight.
-    // Check first: it is the only caller of nids_kv_check, so the call count only
-    // grows if the predicate actually probes; testing it first would short-circuit
-    // the probe away and the predicate could never become true.
+    // Foreground and background probes share the same completion state.
     ASSERT_TRUE(WaitUntil(
         [this, taskId] { return !client_->Check(taskId) && nids_stub_check_calls() >= 1; }));
 
@@ -614,13 +736,13 @@ TEST_F(KvClientNidsTest, CheckProbesTheLibraryCompletionFlag)
 
 TEST_F(KvClientNidsTest, CheckProbeFailureFallsBackToWait)
 {
+    nids_stub_set_check_error(NIDS_KV_ERR_INTERNAL);
     const auto entries = std::vector<KVBuffer>{MakeBuffer(handle(), kBaseAddr, kBlockBytes, 0, 1)};
     TaskId taskId = kInvalidTaskId;
     ASSERT_TRUE(client_->StoreAsync("", entries, taskId).ok());
     ASSERT_TRUE(WaitUntil([] { return nids_stub_call_count() >= 1; }))
         << "the client worker never submitted the IO";
 
-    nids_stub_set_check_error(NIDS_KV_ERR_INTERNAL);
     // A failed probe must not look like "still running", otherwise a poll-then-wait
     // caller would spin forever; it reports complete so the caller reaches Wait.
     ASSERT_TRUE(WaitUntil([this, taskId] { return client_->Check(taskId); }));

@@ -25,6 +25,8 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "nids_stub.h"
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -43,14 +45,19 @@ typedef struct StubRegion {
 typedef struct StubTask {
     uint64_t task_id;
     uint32_t count;
+    uint32_t completed;
+    uint32_t credited;
     int used;
 } StubTask;
 
 static StubRegion g_regions[STUB_MAX_REGIONS];
 static uint32_t g_region_count;
 static StubTask g_tasks[STUB_MAX_TASKS];
+static pthread_mutex_t g_task_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t g_flow_limit;
+static uint32_t g_inflight;
 static NidsStubCall g_calls[NIDS_STUB_MAX_CALLS];
-static uint32_t g_call_count;
+static _Atomic uint32_t g_call_count;
 
 static int32_t g_init_error;
 static int32_t g_register_error;
@@ -61,9 +68,10 @@ static int32_t g_delete_error;
 static uint64_t g_backfill_delta;
 static int32_t g_buffer_too_small_once;
 static uint8_t g_entry_status;
-static uint8_t g_check_completed = 1;
-static int32_t g_check_error;
-static uint32_t g_check_calls;
+static _Atomic uint8_t g_check_completed = 1;
+static _Atomic int32_t g_check_error;
+static _Atomic uint32_t g_check_calls;
+static _Atomic int32_t g_check_gate;
 // Blocks nids_kv_exist until released, so tests can hold a control call in flight.
 static int32_t g_exist_gate;
 static uint32_t g_exist_entered;
@@ -71,7 +79,7 @@ static uint32_t g_exist_entered;
 // submission call is in flight (the window where a task would otherwise be orphaned).
 static volatile int32_t g_submit_gate;
 static uint32_t g_submit_entered;
-static uint32_t g_wait_calls;
+static _Atomic uint32_t g_wait_calls;
 static uint32_t g_abi_version = NID_KV_ABI_VERSION;
 
 static uint32_t g_init_calls;
@@ -98,6 +106,7 @@ static void copy_text(char* target, size_t capacity, const char* source)
 
 static void clear_tasks(void)
 {
+    g_inflight = 0;
     uint32_t index;
     for (index = 0; index < STUB_MAX_TASKS; ++index) { g_tasks[index].used = 0; }
 }
@@ -111,18 +120,49 @@ static int find_task(uint64_t task_id)
     return -1;
 }
 
-static int reserve_task(uint64_t task_id, uint32_t count)
+static int32_t reserve_task(uint64_t task_id, uint32_t count)
 {
     uint32_t index;
+    pthread_mutex_lock(&g_task_lock);
+    if (g_flow_limit && g_inflight + count > g_flow_limit) {
+        pthread_mutex_unlock(&g_task_lock);
+        return NIDS_KV_ERR_FLOW_CONTROL_LIMIT_EXCEEDED;
+    }
     for (index = 0; index < STUB_MAX_TASKS; ++index) {
         if (g_tasks[index].used == 0) {
             g_tasks[index].used = 1;
             g_tasks[index].task_id = task_id;
             g_tasks[index].count = count;
+            g_tasks[index].completed = 0;
+            g_tasks[index].credited = 0;
+            g_inflight += count;
+            pthread_mutex_unlock(&g_task_lock);
             return 0;
         }
     }
-    return -1;
+    pthread_mutex_unlock(&g_task_lock);
+    return NIDS_KV_ERR_INTERNAL;
+}
+
+void nids_stub_set_flow_limit(uint32_t limit) { g_flow_limit = limit; }
+void nids_stub_set_check_gate(int32_t closed) { g_check_gate = closed; }
+
+void nids_stub_complete_entries(uint64_t task_id, uint32_t count)
+{
+    pthread_mutex_lock(&g_task_lock);
+    int index = find_task(task_id);
+    if (index >= 0 && count <= g_tasks[index].count && count > g_tasks[index].completed) {
+        g_tasks[index].completed = count;
+    }
+    pthread_mutex_unlock(&g_task_lock);
+}
+
+uint32_t nids_stub_inflight_entries(void)
+{
+    pthread_mutex_lock(&g_task_lock);
+    uint32_t count = g_inflight;
+    pthread_mutex_unlock(&g_task_lock);
+    return count;
 }
 
 static int32_t record_call(int32_t op, uint64_t task_id, uint32_t kvnsid, const uint64_t* handles,
@@ -168,6 +208,8 @@ void nids_stub_reset(void)
     g_check_completed = 1;
     g_check_error = 0;
     g_check_calls = 0;
+    g_check_gate = 0;
+    g_flow_limit = 0;
     g_exist_gate = 0;
     g_exist_entered = 0;
     g_submit_gate = 0;
@@ -271,9 +313,11 @@ uint32_t nids_stub_pending_tasks(void)
 {
     uint32_t index;
     uint32_t pending = 0;
+    pthread_mutex_lock(&g_task_lock);
     for (index = 0; index < STUB_MAX_TASKS; ++index) {
         if (g_tasks[index].used != 0) { ++pending; }
     }
+    pthread_mutex_unlock(&g_task_lock);
     return pending;
 }
 
@@ -376,8 +420,7 @@ int32_t nids_kv_put_batch(uint64_t task_id, uint32_t kvnsid, const uint64_t* han
         const struct timespec pause = {0, 1000000L};
         nanosleep(&pause, NULL);
     }
-    if (reserve_task(task_id, count) != 0) { return NIDS_KV_ERR_INTERNAL; }
-    return NIDS_KV_SUCCESS;
+    return reserve_task(task_id, count);
 }
 
 int32_t nids_kv_get_batch(uint64_t task_id, uint32_t kvnsid, const uint64_t* handles,
@@ -399,8 +442,7 @@ int32_t nids_kv_get_batch(uint64_t task_id, uint32_t kvnsid, const uint64_t* han
         const struct timespec pause = {0, 1000000L};
         nanosleep(&pause, NULL);
     }
-    if (reserve_task(task_id, count) != 0) { return NIDS_KV_ERR_INTERNAL; }
-    return NIDS_KV_SUCCESS;
+    return reserve_task(task_id, count);
 }
 
 /* Strong-consistency get: identical to nids_kv_get_batch except it records op=5 so
@@ -437,25 +479,39 @@ int32_t nids_kv_check(uint64_t task_id, uint8_t* out_completed)
 {
     if (out_completed == NULL) { return NIDS_KV_ERR_INVALID_PARAM; }
     ++g_check_calls;
-    if (g_check_error != 0) { return g_check_error; }
-    *out_completed = find_task(task_id) < 0 ? 1 : g_check_completed;
+    while (g_check_gate) {
+        const struct timespec pause = {0, 1000000L};
+        nanosleep(&pause, NULL);
+    }
+    const int32_t error = g_check_error;
+    if (error != 0) { return error; }
+    pthread_mutex_lock(&g_task_lock);
+    int index = find_task(task_id);
+    *out_completed = 1;
+    if (index >= 0) {
+        StubTask* task = &g_tasks[index];
+        if (g_check_completed) { task->completed = task->count; }
+        g_inflight -= task->completed - task->credited;
+        task->credited = task->completed;
+        *out_completed = task->completed == task->count;
+    }
+    pthread_mutex_unlock(&g_task_lock);
     return NIDS_KV_SUCCESS;
 }
 #endif /* NIDS_STUB_WITHOUT_CHECK */
 
-int32_t nids_kv_wait(uint64_t task_id, uint32_t wait_mode, uint8_t* out_entry_status,
-                     uint32_t inout_capacity, uint32_t* out_entry_count)
+static int32_t wait_locked(uint64_t task_id, uint8_t* out_entry_status,
+                           uint32_t inout_capacity, uint32_t* out_entry_count)
 {
     int index;
     uint32_t position;
     uint32_t count;
-    (void)wait_mode;
     if (out_entry_count == NULL) { return NIDS_KV_ERR_INVALID_PARAM; }
-    ++g_wait_calls;
     index = find_task(task_id);
     if (index < 0) { return NIDS_KV_ERR_TASK_NOT_FOUND; }
     count = g_tasks[index].count;
     if (g_wait_error != 0) {
+        g_inflight -= count - g_tasks[index].credited;
         g_tasks[index].used = 0;
         return g_wait_error;
     }
@@ -473,8 +529,20 @@ int32_t nids_kv_wait(uint64_t task_id, uint32_t wait_mode, uint8_t* out_entry_st
         out_entry_status[position] = g_entry_status;
     }
     *out_entry_count = count;
+    g_inflight -= count - g_tasks[index].credited;
     g_tasks[index].used = 0;
     return NIDS_KV_SUCCESS;
+}
+
+int32_t nids_kv_wait(uint64_t task_id, uint32_t wait_mode, uint8_t* out_entry_status,
+                     uint32_t inout_capacity, uint32_t* out_entry_count)
+{
+    (void)wait_mode;
+    ++g_wait_calls;
+    pthread_mutex_lock(&g_task_lock);
+    int32_t status = wait_locked(task_id, out_entry_status, inout_capacity, out_entry_count);
+    pthread_mutex_unlock(&g_task_lock);
+    return status;
 }
 
 int32_t nids_kv_exist(uint32_t kvnsid, const NidsKvBlockKey* keys, uint32_t count,

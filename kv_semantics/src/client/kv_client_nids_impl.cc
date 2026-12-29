@@ -52,7 +52,7 @@ constexpr std::uint64_t kMaxSubmissionWaitMs = 60 * 60 * 1000;
 // defers the wait to nids_kv_destroy.
 constexpr std::size_t kReapQueueCapacity = 64;
 
-// ACL 的当前设备是按线程绑定的。NIDS 的 worker/control/reaper 线程必须各自
+// ACL 的当前设备是按线程绑定的。NIDS 的 worker/control/reaper/check 线程必须各自
 // 绑定一次；device_id<0 时沿用当前线程设备，没有则回退到 0（与 librdma 在
 // 调用方没有 ACL 上下文时的默认设备一致）。
 void BindLoopThreadDevice(runtime::Device& device, std::int32_t configuredDeviceId,
@@ -143,6 +143,18 @@ Status KvClientNidsImpl::Init(const KvClientConfig& config)
         deviceId = config.transportConfigs.front().deviceId;
     }
 
+    const auto enabled =
+        GetAttr(attrs, {"nids.background_check_enabled", "nids_background_check_enabled"});
+    if (!enabled.empty() && enabled != "true" && enabled != "false" && enabled != "1" &&
+        enabled != "0") {
+        return Status::Error(StatusCode::INVALID_ARGUMENT, "invalid nids.background_check_enabled");
+    }
+    const auto interval = GetAttr(attrs, {"nids.check_interval_us", "nids_check_interval_us"});
+    const auto intervalUs = interval.empty() ? 100 : ParseConfigUint64(interval, 0);
+    if (intervalUs == 0 || intervalUs > std::numeric_limits<std::uint32_t>::max()) {
+        return Status::Error(StatusCode::INVALID_ARGUMENT, "invalid nids.check_interval_us");
+    }
+
     std::size_t maxIoCount = kDefaultMaxIoCount;
     const auto ioCountAttr = GetAttr(attrs, {"nids.max_io_count", "nids_max_io_count"});
     if (!ioCountAttr.empty()) {
@@ -201,6 +213,8 @@ Status KvClientNidsImpl::Init(const KvClientConfig& config)
     keyResolver_ = CreateDefaultKeyResolver(config.keyResolution, configuredNamespaceId);
     configuredNamespaceId_ = configuredNamespaceId;
     loopDeviceId_ = deviceId;
+    backgroundCheckEnabled_ = enabled != "false" && enabled != "0";
+    checkInterval_ = std::chrono::microseconds{intervalUs};
     maxIoCount_ = maxIoCount;
     shutdownWaiterTimeoutMs_ = shutdownWaiterTimeoutMs;
 
@@ -227,6 +241,10 @@ Status KvClientNidsImpl::Init(const KvClientConfig& config)
     worker_ = std::thread(&KvClientNidsImpl::WorkerLoop, this);
     controlWorker_ = std::thread(&KvClientNidsImpl::ControlLoop, this);
     reapWorker_ = std::thread(&KvClientNidsImpl::ReaperLoop, this);
+    if (backgroundCheckEnabled_) {
+        stopChecker_ = false;
+        checkWorker_ = std::thread(&KvClientNidsImpl::CheckLoop, this);
+    }
     {
         std::lock_guard<std::mutex> lock{waitersMu_};
         acceptingWaiters_ = true;
@@ -235,9 +253,10 @@ Status KvClientNidsImpl::Init(const KvClientConfig& config)
 
     KV_INFO(
         "KVClient[NIDS] initialized: client_id={}, library={}, main_config={}, device_id={}, "
-        "max_io_count={}, client_wait_timeout_ms={} (unused: librdma times the wait)",
+        "max_io_count={}, background_check_enabled={}, check_interval_us={}, "
+        "client_wait_timeout_ms={} (unused: librdma times the wait)",
         config_.clientId, context.loadedPath(), mainConfigPath, deviceId, maxIoCount,
-        config.defaultWaitTimeoutMs);
+        backgroundCheckEnabled_, checkInterval_.count(), config.defaultWaitTimeoutMs);
     return Status::OK();
 }
 
@@ -257,6 +276,17 @@ Status KvClientNidsImpl::Shutdown()
     controlCv_.notify_all();
     if (worker_.joinable()) { worker_.join(); }
     if (controlWorker_.joinable()) { controlWorker_.join(); }
+
+    // The submission worker can no longer enqueue probes. Join before releasing the ABI.
+    if (checkWorker_.joinable()) {
+        {
+            std::lock_guard<std::mutex> lock{checkMu_};
+            stopChecker_ = true;
+        }
+        checkCv_.notify_one();
+        checkWorker_.join();
+        checkQueue_ = {};
+    }
 
     TaskPtr pending;
     while (taskQueue_.TryPop(pending)) {}
@@ -857,6 +887,7 @@ void KvClientNidsImpl::ProcessEntryTask(const TaskPtr& task)
         }
         if (code == NIDS_KV_SUCCESS) {
             bool abandonedDuringSubmit = false;
+            bool scheduleCheck = false;
             {
                 std::lock_guard<std::mutex> lock{task->mutex};
                 // Publish the ID and submitted flag together so Wait cannot time out
@@ -866,12 +897,14 @@ void KvClientNidsImpl::ProcessEntryTask(const TaskPtr& task)
                 } else {
                     task->nidsTaskId = nidsTaskId;
                     task->submitted = true;
+                    scheduleCheck = backgroundCheckEnabled_ && !task->claimed;
                 }
             }
             if (abandonedDuringSubmit) {
                 EnqueueReap(nidsTaskId, count);
             } else {
                 task->cv.notify_all();
+                if (scheduleCheck) { EnqueueCheck(task); }
             }
             return;
         }
@@ -908,22 +941,83 @@ void KvClientNidsImpl::ProcessEntryTask(const TaskPtr& task)
     }
 }
 
+void KvClientNidsImpl::EnqueueCheck(const TaskPtr& task)
+{
+    {
+        std::lock_guard<std::mutex> lock{checkMu_};
+        checkQueue_.push({std::chrono::steady_clock::now(), task});
+    }
+    checkCv_.notify_one();
+}
+
+void KvClientNidsImpl::CheckLoop()
+{
+    using Clock = std::chrono::steady_clock;
+    runtime::Device device;
+    BindLoopThreadDevice(device, loopDeviceId_, "NIDS check loop");
+    auto nextWarning = Clock::time_point::min();
+    std::unique_lock<std::mutex> lock{checkMu_};
+    while (!stopChecker_) {
+        if (checkQueue_.empty()) {
+            checkCv_.wait(lock);
+            continue;
+        }
+        // Copy the deadline: a producer can reallocate the heap during wait_until.
+        const auto due = checkQueue_.top().due;
+        if (due > Clock::now()) {
+            checkCv_.wait_until(lock, due);
+            continue;
+        }
+        auto task = checkQueue_.top().task.lock();
+        checkQueue_.pop();
+        if (!task) { continue; }
+        lock.unlock();
+        const auto result = ProbeTask(task);
+        if (result == ProbeResult::ERROR && Clock::now() >= nextWarning) {
+            KV_WARN("NIDS background check failed for client_task_id={}, retrying", task->taskId);
+            nextWarning = Clock::now() + std::chrono::seconds{1};
+        }
+        const auto delay = result == ProbeResult::ERROR
+                               ? std::max(checkInterval_, std::chrono::microseconds{1000})
+                               : checkInterval_;
+        lock.lock();
+        if (result == ProbeResult::PENDING || result == ProbeResult::ERROR) {
+            checkQueue_.push({Clock::now() + delay, task});
+        }
+    }
+}
+
+KvClientNidsImpl::ProbeResult KvClientNidsImpl::ProbeTask(const TaskPtr& task)
+{
+    std::uint64_t nidsTaskId = kInvalidTaskId;
+    {
+        std::lock_guard<std::mutex> lock{task->mutex};
+        if (task->completed || task->ioDone) { return ProbeResult::DONE; }
+        if (task->claimed || task->abandoned || !task->submitted ||
+            task->nidsTaskId == kInvalidTaskId) {
+            return ProbeResult::SKIP;
+        }
+        if (task->probing) { return ProbeResult::PENDING; }
+        task->probing = true;
+        nidsTaskId = task->nidsTaskId;
+    }
+
+    std::uint8_t completed = 0;
+    const auto code = api_.check(nidsTaskId, &completed);
+    {
+        std::lock_guard<std::mutex> lock{task->mutex};
+        task->probing = false;
+        task->ioDone = code == NIDS_KV_SUCCESS && completed != 0;
+    }
+    task->cv.notify_all();
+    if (code != NIDS_KV_SUCCESS) { return ProbeResult::ERROR; }
+    return completed ? ProbeResult::DONE : ProbeResult::PENDING;
+}
+
 bool KvClientNidsImpl::Check(TaskId taskId)
 {
     auto task = FindTask(taskId);
     if (!task) { return true; }
-
-    bool submitted = false;
-    std::uint64_t nidsTaskId = kInvalidTaskId;
-    {
-        std::lock_guard<std::mutex> lock{task->mutex};
-        // A finished control task, or a task Wait already drained, is complete.
-        if (task->completed) { return true; }
-        submitted = task->submitted;
-        nidsTaskId = task->nidsTaskId;
-    }
-    // Still queued on the client worker: nothing has reached the library yet.
-    if (!submitted || nidsTaskId == kInvalidTaskId) { return false; }
 
     {
         // Probes touch the process-wide context too, so share the waiter count that
@@ -934,14 +1028,14 @@ bool KvClientNidsImpl::Check(TaskId taskId)
     }
     WaiterScope waiterScope{waitersMu_, waitersCv_, activeWaiters_};
 
-    std::uint8_t completed = 0;
-    if (api_.check(nidsTaskId, &completed) != NIDS_KV_SUCCESS) {
+    const auto result = ProbeTask(task);
+    if (result == ProbeResult::ERROR) {
         // Check is advisory: fall back to "looks complete" so the caller moves on to
         // Wait, which surfaces the real error and consumes the task.
-        KV_DEBUG("nids_kv_check failed for nids_task_id={}", nidsTaskId);
+        KV_DEBUG("nids_kv_check failed for client_task_id={}", taskId);
         return true;
     }
-    return completed != 0;
+    return result == ProbeResult::DONE;
 }
 
 Status KvClientNidsImpl::Wait(TaskId taskId, std::uint64_t timeoutMs, TaskResult& result)
@@ -990,6 +1084,8 @@ Status KvClientNidsImpl::Wait(TaskId taskId, std::uint64_t timeoutMs, TaskResult
     {
         std::unique_lock<std::mutex> lock{task->mutex};
         task->cv.wait_until(lock, deadline, [&task] { return task->submitted || task->completed; });
+        // claimed prevents new probes. Hand off only the in-flight check, never wait for ioDone.
+        task->cv.wait(lock, [&task] { return !task->probing; });
         completed = task->completed;
         if (!completed && !task->submitted) {
             // Nothing was submitted within the budget: tell the worker to drop the task

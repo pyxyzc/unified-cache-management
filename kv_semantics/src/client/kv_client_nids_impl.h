@@ -32,6 +32,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <queue>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -50,7 +51,7 @@ namespace kv {
 // single global context (see nids::NidsContext). Each instance keeps its own
 // task table and memory-region view. Submission runs on a dedicated worker to
 // keep SubmitAsync non-blocking; Wait blocks on the ABI wait call, whose timeout
-// is enforced inside librdma. The three consumer loops bind the configured
+// is enforced inside librdma. The consumer loops bind the configured
 // device on their own threads; callers whose threads enter the library
 // themselves (wait/check/register/destroy) own that binding for their threads.
 class KvClientNidsImpl final : public KvClient {
@@ -117,6 +118,9 @@ private:
         std::optional<QueryResult> queryResult;
         bool claimed{false};
         bool submitted{false};
+        // Check releases flow credits only. Wait still owns results and ABI cleanup.
+        bool ioDone{false};
+        bool probing{false};
         bool completed{false};
         // Set when Wait gave up on the submission phase; the worker then drops the
         // task before touching the library instead of submitting it for nobody.
@@ -178,6 +182,10 @@ private:
     Status Enqueue(const TaskPtr& task);
 
     void WorkerLoop();
+    enum class ProbeResult { PENDING, DONE, SKIP, ERROR };
+    ProbeResult ProbeTask(const TaskPtr& task);
+    void CheckLoop();
+    void EnqueueCheck(const TaskPtr& task);
     // Runs the synchronous exist/delete calls, keeping them off the submission path.
     void ControlLoop();
     // Consumes ABI tasks whose caller gave up, so NIDS resources are freed promptly
@@ -228,6 +236,19 @@ private:
     SpscRingQueue<TaskPtr> taskQueue_;
     std::atomic_bool stopWorker_{true};
     std::thread worker_;
+    // One deadline per submitted IO task. A consumed task may expire before its turn.
+    struct PendingCheck {
+        std::chrono::steady_clock::time_point due;
+        std::weak_ptr<Task> task;
+        bool operator<(const PendingCheck& other) const { return due > other.due; }
+    };
+    bool backgroundCheckEnabled_{true};
+    std::chrono::microseconds checkInterval_{100};
+    std::mutex checkMu_;
+    std::condition_variable checkCv_;
+    std::priority_queue<PendingCheck> checkQueue_;
+    bool stopChecker_{true};
+    std::thread checkWorker_;
     // query/delete are synchronous ABI calls, so they get their own consumer and
     // queue; a slow control call then cannot delay an IO submission behind it.
     std::condition_variable controlCv_;

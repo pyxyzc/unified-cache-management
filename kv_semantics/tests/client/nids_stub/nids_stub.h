@@ -50,6 +50,10 @@ void nids_stub_set_buffer_too_small_once(int32_t enabled);
 void nids_stub_set_entry_status(uint8_t status);
 /* Value reported by nids_kv_check for known tasks (default 1). */
 void nids_stub_set_check_completed(uint8_t completed);
+void nids_stub_set_check_gate(int32_t closed);
+void nids_stub_set_flow_limit(uint32_t limit);
+void nids_stub_complete_entries(uint64_t task_id, uint32_t count);
+uint32_t nids_stub_inflight_entries(void);
 void nids_stub_set_check_error(int32_t code);
 /* When gate != 0, nids_kv_exist blocks until it is cleared; entered counts calls. */
 void nids_stub_set_exist_gate(int32_t gate);
