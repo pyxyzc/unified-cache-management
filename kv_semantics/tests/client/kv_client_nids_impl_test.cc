@@ -592,7 +592,7 @@ TEST_F(KvClientNidsTest, PartialCompletionAdmitsNextBatchBeforeAnyWait)
     nids_stub_set_check_completed(0);
     const auto entry = MakeBuffer(handle(), kBaseAddr, kBlockBytes, 0, 1);
     TaskId first, second;
-    ASSERT_TRUE(client_->StoreAsync(std::vector<KVBuffer>(4, entry), first).ok());
+    ASSERT_TRUE(client_->StoreAsync("", std::vector<KVBuffer>(4, entry), first).ok());
     ASSERT_TRUE(WaitUntil([] { return nids_stub_inflight_entries() == 4; }));
     const auto firstId = nids_stub_call(0)->task_id;
     nids_stub_complete_entries(firstId, 2);
@@ -601,7 +601,7 @@ TEST_F(KvClientNidsTest, PartialCompletionAdmitsNextBatchBeforeAnyWait)
     ASSERT_TRUE(WaitUntil([=] { return nids_stub_check_calls() > probes; }));
     EXPECT_EQ(nids_stub_inflight_entries(), 2U);
 
-    ASSERT_TRUE(client_->LoadAsync(std::vector<KVBuffer>(2, entry), second).ok());
+    ASSERT_TRUE(client_->LoadAsync("", std::vector<KVBuffer>(2, entry), second).ok());
     ASSERT_TRUE(WaitUntil([] { return nids_stub_pending_tasks() == 2; }));
     EXPECT_EQ(nids_stub_inflight_entries(), 4U);
     // The shorter task must be probed even while the first is incomplete.
@@ -626,7 +626,7 @@ TEST_F(KvClientNidsTest, DisabledCheckerLeavesFlowCreditsUntilWait)
     nids_stub_set_flow_limit(1);
     const auto entry = MakeBuffer(handle(), kBaseAddr, kBlockBytes, 0, 1);
     TaskId first;
-    ASSERT_TRUE(client_->StoreAsync({entry}, first).ok());
+    ASSERT_TRUE(client_->StoreAsync("", {entry}, first).ok());
     ASSERT_TRUE(WaitUntil([] { return nids_stub_pending_tasks() == 1; }));
     EXPECT_FALSE(StoreAndWait({entry}).ok());
     EXPECT_EQ(nids_stub_check_calls(), 0U);
@@ -641,7 +641,8 @@ TEST_F(KvClientNidsTest, BackgroundProbeRetriesAndCachesCompletionWithoutConsumi
     nids_stub_set_check_error(NIDS_KV_ERR_INTERNAL);
     nids_stub_set_entry_status(3);
     TaskId id;
-    ASSERT_TRUE(client_->StoreAsync({MakeBuffer(handle(), kBaseAddr, kBlockBytes, 0, 1)}, id).ok());
+    const auto entry = MakeBuffer(handle(), kBaseAddr, kBlockBytes, 0, 1);
+    ASSERT_TRUE(client_->StoreAsync("", {entry}, id).ok());
     ASSERT_TRUE(WaitUntil([] { return nids_stub_check_calls() >= 2; }));
     nids_stub_set_check_error(0);
     ASSERT_TRUE(WaitUntil([] { return nids_stub_inflight_entries() == 0; }));
@@ -666,7 +667,8 @@ TEST_F(KvClientNidsTest, WaitHandsOffInFlightProbeWithoutWaitingForIoDone)
         ~ReleaseGate() { nids_stub_set_check_gate(0); }
     } release;
     TaskId id;
-    ASSERT_TRUE(client_->LoadAsync({MakeBuffer(handle(), kBaseAddr, kBlockBytes, 0, 1)}, id).ok());
+    const auto entry = MakeBuffer(handle(), kBaseAddr, kBlockBytes, 0, 1);
+    ASSERT_TRUE(client_->LoadAsync("", {entry}, id).ok());
     ASSERT_TRUE(WaitUntil([] { return nids_stub_check_calls() == 1; }));
     EXPECT_FALSE(client_->Check(id));
     std::atomic<int> rejected{0};
@@ -694,7 +696,8 @@ TEST_F(KvClientNidsTest, RestartDropsPendingProbesAndStartsNewChecker)
 {
     nids_stub_set_check_completed(0);
     TaskId id;
-    ASSERT_TRUE(client_->LoadAsync({MakeBuffer(handle(), kBaseAddr, kBlockBytes, 0, 1)}, id).ok());
+    const auto entry = MakeBuffer(handle(), kBaseAddr, kBlockBytes, 0, 1);
+    ASSERT_TRUE(client_->LoadAsync("", {entry}, id).ok());
     ASSERT_TRUE(WaitUntil([] { return nids_stub_check_calls() >= 1; }));
     ASSERT_TRUE(client_->Shutdown().ok());
     EXPECT_EQ(nids_stub_pending_tasks(), 0U);
@@ -705,7 +708,8 @@ TEST_F(KvClientNidsTest, RestartDropsPendingProbesAndStartsNewChecker)
     ASSERT_TRUE(client_->Init(config).ok());
     registered_ = RegisterDefaultRegion();
     const auto calls = nids_stub_check_calls();
-    ASSERT_TRUE(client_->LoadAsync({MakeBuffer(handle(), kBaseAddr, kBlockBytes, 0, 2)}, id).ok());
+    const auto next = MakeBuffer(handle(), kBaseAddr, kBlockBytes, 0, 2);
+    ASSERT_TRUE(client_->LoadAsync("", {next}, id).ok());
     ASSERT_TRUE(WaitUntil([=] { return nids_stub_check_calls() > calls; }));
     TaskResult result;
     EXPECT_TRUE(client_->Wait(id, 1000, result).ok());
